@@ -43,5 +43,5 @@ To facilitate debugging, the current code differs from the paper's implementatio
 
 #### 3.Notes
 
-- Vivado 2024.2 is required; otherwise, restoring the project will result in errors.
+- Vivado 2024.2 is required; otherwise, restoring the project may result in errors.
 - Project files and recovery files cannot be in the same directory.
