@@ -1,4 +1,4 @@
-### STRICE Project README
+### STRIDE Project README
 
 #### 1. Usage Instructions
 
