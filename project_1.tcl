@@ -793,6 +793,8 @@ set_property -name "target_constrs_file" -value "[get_files [list "*new/success.
 set_property -name "target_part" -value "xc7k325tffg676-2" -objects $obj
 set_property -name "target_ucf" -value "[get_files [list "*new/success.xdc"]]" -objects $obj
 
+source [file join $origin_dir scripts configure_stt_update.tcl]
+
 # Create 'sim_1' fileset (if not found)
 if {[string equal [get_filesets -quiet sim_1] ""]} {
   create_fileset -simset sim_1

@@ -1,22 +1,25 @@
+// RGMII transmit adapter: serialize GMII bytes into two four-bit nibbles.
+// ODDRs forward the transmit clock and drive the data/control pins.
+
 `timescale  1ns/1ns
 ////////////////////////////////////////////////////////////////////////
 // Author  : EmbedFire
-// 实验平台: 野火FPGA系列开发板
-// 公司    : http://www.embedfire.com
-// 论坛    : http://www.firebbs.cn
-// 淘宝    : https://fire-stm32.taobao.com
+// Platform: EmbedFire FPGA development boards.
+// Company : http://www.embedfire.com
+// Forum   : http://www.firebbs.cn
+// Store   : https://fire-stm32.taobao.com
 ////////////////////////////////////////////////////////////////////////
 
 module rgmii_tx(
-    //GMII发送端口
-    input              gmii_tx_clk , //GMII发送时钟
-    input              gmii_tx_en  , //GMII输出数据有效信号
-    input       [7:0]  gmii_txd    , //GMII输出数据
+    // GMII transmit interface.
+    input              gmii_tx_clk , // GMII transmit clock.
+    input              gmii_tx_en  , // GMII transmit-data valid.
+    input       [7:0]  gmii_txd    , // Eight-bit GMII transmit data.
 
-    //RGMII发送端口
-    output             rgmii_txc   , //RGMII发送数据时钟
-    output             rgmii_tx_ctl, //RGMII输出数据有效信号
-    output      [3:0]  rgmii_txd     //RGMII输出数据
+    // RGMII transmit interface.
+    output             rgmii_txc   , // Forwarded RGMII transmit clock.
+    output             rgmii_tx_ctl, // DDR transmit control to the PHY.
+    output      [3:0]  rgmii_txd     // DDR transmit data to the PHY.
     );
 
 //*****************************************************
@@ -43,7 +46,7 @@ ODDR2 #(
 genvar i;
 generate for (i=0; i<4; i=i+1)
     begin : txdata_bus
-        //输出双沿采样寄存器 (rgmii_txd)
+        // Serialize each GMII byte using a DDR output register.
 
     ODDR2 #(
        .DDR_ALIGNMENT("C0"), // Sets output alignment to "NONE", "C0" or "C1"

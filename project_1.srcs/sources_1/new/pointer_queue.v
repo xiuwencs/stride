@@ -1,15 +1,20 @@
-module pointer_queue 
+// FIFO wrapper for verification pointer descriptors.
+// Each entry contains a global position, an eight-bit length, and a 16-bit
+// backward distance. sys_rst_n connects directly to the IP's active-high srst;
+// the top level supplies the inverted system reset and gates accesses on pause.
+
+module pointer_queue
 #(
 	parameter STATE_WIDTH = 11,
     parameter INDEX_WIDTH = 32
 	)
 	(
-	input wire      										sys_clk,    
-	input wire 												sys_rst_n, 
+	input wire      										sys_clk,
+	input wire 												sys_rst_n,
 	input wire 												en_read,
 	input wire 												en_write,
 	input wire 	[INDEX_WIDTH + 24 - 1:0] 		data_from_scan,
-    
+
 	output wire [INDEX_WIDTH + 24 - 1:0]		    data_to_v,
 	output wire full,
 	output wire empty
@@ -26,4 +31,4 @@ pq_fifo pq_fifo_inst (
   .empty(empty)              // output wire empty
 );
 
-endmodule 
+endmodule
