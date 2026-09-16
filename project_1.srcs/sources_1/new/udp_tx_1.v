@@ -1,24 +1,29 @@
+// Serialize result words as Ethernet/IPv4/UDP frames.
+// The outer controller divides the result payload into packets of at most
+// 1472 bytes and inserts inter-packet gaps. The inner controller emits headers,
+// payload, and Ethernet FCS, then requests a fresh CRC seed for the next frame.
+
 `timescale  1ns/1ns
 ////////////////////////////////////////////////////////////////////////
 // Author  : EmbedFire / Modified by AI Assistant
-// 实验平台: 野火FPGA系列开发板
+// Platform: EmbedFire FPGA development boards.
 ////////////////////////////////////////////////////////////////////////
 
 module udp_tx(
-    input                clk        , //时钟信号
-    input                rst_n      , //复位信号，低电平有效
+    input                clk        , // Module clock.
+    input                rst_n      , // Active-low asynchronous reset.
 
-    input                tx_start_en, //以太网开始发送信号
-    input        [31:0]  tx_data    , //以太网待发送数据
-    input        [15:0]  tx_byte_num, //以太网发送的总有效字节数 (现支持 >1472 字节)
-    input        [31:0]  crc_data   , //CRC校验数据
-    input         [7:0]  crc_next   , //CRC下次校验完成数据
-    output  reg          tx_done    , //以太网发送全部完成信号 (所有分片发送完毕)
-    output  reg          tx_req     , //读数据请求信号
-    output  reg          gmii_tx_en , //GMII输出数据有效信号
-    output  reg  [7:0]   gmii_txd   , //GMII输出数据
-    output  reg          crc_en     , //CRC开始校验使能
-    output  reg          crc_clr      //CRC数据复位信号
+    input                tx_start_en, // Start request; the transmitter detects its rising edge.
+    input        [31:0]  tx_data    , // Next 32-bit payload word from the result FIFO.
+    input        [15:0]  tx_byte_num, // Total payload size in bytes across all transmitted packets.
+    input        [31:0]  crc_data   , // Registered CRC accumulator.
+    input         [7:0]  crc_next   , // Combinational CRC value after the current byte.
+    output  reg          tx_done    , // One-cycle pulse after all output packets have been sent.
+    output  reg          tx_req     , // Result FIFO read request.
+    output  reg          gmii_tx_en , // GMII transmit-data valid.
+    output  reg  [7:0]   gmii_txd   , // Eight-bit GMII transmit data.
+    output  reg          crc_en     , // Enables the CRC update for the current byte.
+    output  reg          crc_clr      // Restores the CRC seed between frames.
     );
 
 //parameter define
@@ -27,21 +32,21 @@ parameter BOARD_IP  = {8'd0,8'd0,8'd0,8'd0};
 parameter  DES_MAC   = 48'hff_ff_ff_ff_ff_ff;
 parameter  DES_IP    = {8'd0,8'd0,8'd0,8'd0};
 
-localparam  st_idle      = 7'b000_0001; 
-localparam  st_check_sum = 7'b000_0010; 
-localparam  st_preamble  = 7'b000_0100; 
-localparam  st_eth_head  = 7'b000_1000; 
-localparam  st_ip_head   = 7'b001_0000; 
-localparam  st_tx_data   = 7'b010_0000; 
-localparam  st_crc       = 7'b100_0000; 
+localparam  st_idle      = 7'b000_0001;
+localparam  st_check_sum = 7'b000_0010;
+localparam  st_preamble  = 7'b000_0100;
+localparam  st_eth_head  = 7'b000_1000;
+localparam  st_ip_head   = 7'b001_0000;
+localparam  st_tx_data   = 7'b010_0000;
+localparam  st_crc       = 7'b100_0000;
 
-localparam  ETH_TYPE     = 16'h0800  ;  
+localparam  ETH_TYPE     = 16'h0800  ;
 localparam  MIN_DATA_NUM = 16'd18    ;
 
 //---------------------------------------------------------
-// 新增: 多包分片发送控制状态机参数
+// Multi-packet transmit control.
 //---------------------------------------------------------
-localparam MAX_TX_DATA_NUM = 16'd1472; // UDP单包最大负载(1500-20-8), 必须是4的倍数以对齐FIFO
+localparam MAX_TX_DATA_NUM = 16'd1472; // Maximum UDP payload: 1500-byte MTU minus IPv4/UDP headers, word aligned.
 localparam M_IDLE = 3'd0;
 localparam M_SEND = 3'd1;
 localparam M_WAIT = 3'd2;
@@ -51,30 +56,30 @@ localparam M_IPG  = 3'd3;
 reg  [6:0]   cur_state      ;
 reg  [6:0]   next_state     ;
 
-reg  [7:0]   preamble[7:0]  ; 
-reg  [7:0]   eth_head[13:0] ; 
-reg  [31:0]  ip_head[6:0]   ; 
+reg  [7:0]   preamble[7:0]  ;
+reg  [7:0]   eth_head[13:0] ;
+reg  [31:0]  ip_head[6:0]   ;
 
 reg          start_en_d0    ;
 reg          start_en_d1    ;
-reg  [15:0]  tx_data_num    ; //当前包发送的有效字节数
-reg  [15:0]  total_num      ; 
+reg  [15:0]  tx_data_num    ; // Payload size of the current packet in bytes.
+reg  [15:0]  total_num      ;
 reg          trig_tx_en     ;
-reg  [15:0]  udp_num        ; 
-reg          skip_en        ; 
+reg  [15:0]  udp_num        ;
+reg          skip_en        ;
 reg  [4:0]   cnt            ;
-reg  [31:0]  check_buffer   ; 
+reg  [31:0]  check_buffer   ;
 reg  [1:0]   tx_bit_sel     ;
-reg  [15:0]  data_cnt       ; 
-reg          tx_done_t      ; // 单包发送完成信号
-reg  [4:0]   real_add_cnt   ; 
+reg  [15:0]  data_cnt       ;
+reg          tx_done_t      ; // Completion pulse for one Ethernet frame.
+reg  [4:0]   real_add_cnt   ;
 
-// 新增寄存器
+// Multi-packet transmit state.
 reg  [2:0]   m_state;
-reg  [15:0]  remain_bytes;    // 剩余未发送的总字节数
-reg  [15:0]  current_bytes;   // 当前分片需要发送的字节数
-reg  [7:0]   ipg_timer;       // 帧间隙计时器
-reg          sub_tx_start;    // 触发底层单包发送的信号
+reg  [15:0]  remain_bytes;    // Payload bytes still to be transmitted.
+reg  [15:0]  current_bytes;   // Payload bytes in the current packet.
+reg  [7:0]   ipg_timer;       // Inter-packet gap timer.
+reg          sub_tx_start;    // Starts the single-packet transmitter.
 
 //wire define
 wire         pos_start_en    ;
@@ -88,7 +93,7 @@ assign  pos_start_en = (~start_en_d1) & start_en_d0;
 assign  real_tx_data_num = (tx_data_num >= MIN_DATA_NUM)
                            ? tx_data_num : MIN_DATA_NUM;
 
-//采tx_start_en的上升沿
+// Detect the rising edge of the transmit request.
 always @(posedge clk or negedge rst_n) begin
     if(!rst_n) begin
         start_en_d0 <= 1'b0;
@@ -101,7 +106,7 @@ always @(posedge clk or negedge rst_n) begin
 end
 
 //---------------------------------------------------------
-// 新增: 多包分片控制状态机 (负责将总数据拆成多个不超过1472字节的包)
+// Split the result stream into UDP packets of at most 1472 bytes.
 //---------------------------------------------------------
 always @(posedge clk or negedge rst_n) begin
     if(!rst_n) begin
@@ -113,7 +118,7 @@ always @(posedge clk or negedge rst_n) begin
         tx_done <= 1'b0;
     end else begin
         sub_tx_start <= 1'b0;
-        tx_done <= 1'b0; // 全局发送完成脉冲，默认拉低
+        tx_done <= 1'b0;
         case(m_state)
             M_IDLE: begin
                 if(pos_start_en) begin
@@ -122,7 +127,7 @@ always @(posedge clk or negedge rst_n) begin
                 end
             end
             M_SEND: begin
-                // 如果剩余数据超过单包最大限制，则截断
+                // Limit this packet to the configured maximum payload size.
                 if(remain_bytes > MAX_TX_DATA_NUM) begin
                     current_bytes <= MAX_TX_DATA_NUM;
                     remain_bytes <= remain_bytes - MAX_TX_DATA_NUM;
@@ -130,24 +135,24 @@ always @(posedge clk or negedge rst_n) begin
                     current_bytes <= remain_bytes;
                     remain_bytes <= 16'd0;
                 end
-                sub_tx_start <= 1'b1; // 触发底层状态机发送当前包
+                sub_tx_start <= 1'b1;
                 m_state <= M_WAIT;
             end
             M_WAIT: begin
-                if(tx_done_t) begin // 底层告知“当前单包发送完毕”
+                if(tx_done_t) begin
                     if(remain_bytes == 16'd0) begin
                         m_state <= M_IDLE;
-                        tx_done <= 1'b1; // 所有数据发送完成
+                        tx_done <= 1'b1;
                     end else begin
-                        m_state <= M_IPG; // 还有剩余数据，进入帧间隙等待
+                        m_state <= M_IPG;
                         ipg_timer <= 8'd0;
                     end
                 end
             end
             M_IPG: begin
-                // 帧间隙(Inter-Packet Gap)，千兆以太网需等待一小段时间防丢包
+                // Wait for the Ethernet inter-packet gap before starting the next frame.
                 if(ipg_timer >= 8'd20) begin
-                    m_state <= M_SEND; // 继续发送下一包
+                    m_state <= M_SEND;
                 end else begin
                     ipg_timer <= ipg_timer + 1'b1;
                 end
@@ -157,7 +162,7 @@ always @(posedge clk or negedge rst_n) begin
     end
 end
 
-//寄存当前包数据有效字节
+// Latch the payload byte count for the current packet.
 always @(posedge clk or negedge rst_n) begin
     if(!rst_n) begin
         tx_data_num <= 16'd0;
@@ -165,7 +170,7 @@ always @(posedge clk or negedge rst_n) begin
         udp_num <= 16'd0;
     end
     else begin
-        // 改为由 sub_tx_start 触发更新
+        // Latch packet metadata on the per-packet start request.
         if(sub_tx_start && cur_state==st_idle) begin
             tx_data_num <= current_bytes;
             total_num <= current_bytes + 16'd28;
@@ -174,13 +179,13 @@ always @(posedge clk or negedge rst_n) begin
     end
 end
 
-//触发单包发送信号
+// Start the single-packet transmit sequencer.
 always @(posedge clk or negedge rst_n) begin
     if(!rst_n)
         trig_tx_en <= 1'b0;
     else
-        // 原为 pos_start_en，现在交给多包控制状态机触发
-        trig_tx_en <= sub_tx_start; 
+        // Use the per-packet controller to start this frame.
+        trig_tx_en <= sub_tx_start;
 end
 
 always @(posedge clk or negedge rst_n) begin
@@ -193,43 +198,43 @@ end
 always @(*) begin
     next_state = st_idle;
     case(cur_state)
-        st_idle     : begin                               
+        st_idle     : begin
             if(skip_en)
                 next_state = st_check_sum;
             else
                 next_state = st_idle;
         end
-        st_check_sum: begin                               
+        st_check_sum: begin
             if(skip_en)
                 next_state = st_preamble;
             else
                 next_state = st_check_sum;
         end
-        st_preamble : begin                               
+        st_preamble : begin
             if(skip_en)
                 next_state = st_eth_head;
             else
                 next_state = st_preamble;
         end
-        st_eth_head : begin                               
+        st_eth_head : begin
             if(skip_en)
                 next_state = st_ip_head;
             else
                 next_state = st_eth_head;
         end
-        st_ip_head : begin                                
+        st_ip_head : begin
             if(skip_en)
                 next_state = st_tx_data;
             else
                 next_state = st_ip_head;
         end
-        st_tx_data : begin                                
+        st_tx_data : begin
             if(skip_en)
                 next_state = st_crc;
             else
                 next_state = st_tx_data;
         end
-        st_crc: begin                                     
+        st_crc: begin
             if(skip_en)
                 next_state = st_idle;
             else
@@ -239,7 +244,7 @@ always @(*) begin
     endcase
 end
 
-//发送数据
+// Serialize Ethernet, IPv4, UDP, payload, and FCS bytes.
 always @(posedge clk or negedge rst_n) begin
     if(!rst_n) begin
         skip_en <= 1'b0;
@@ -254,7 +259,7 @@ always @(posedge clk or negedge rst_n) begin
         tx_done_t <= 1'b0;
         data_cnt <= 16'd0;
         real_add_cnt <= 5'd0;
-        
+
         preamble[0] <= 8'h55;
         preamble[1] <= 8'h55;
         preamble[2] <= 8'h55;
@@ -263,21 +268,21 @@ always @(posedge clk or negedge rst_n) begin
         preamble[5] <= 8'h55;
         preamble[6] <= 8'h55;
         preamble[7] <= 8'hd5;
-        
+
         eth_head[0] <= DES_MAC[47:40];
         eth_head[1] <= DES_MAC[39:32];
         eth_head[2] <= DES_MAC[31:24];
         eth_head[3] <= DES_MAC[23:16];
         eth_head[4] <= DES_MAC[15:8];
         eth_head[5] <= DES_MAC[7:0];
-        
+
         eth_head[6] <= BOARD_MAC[47:40];
         eth_head[7] <= BOARD_MAC[39:32];
         eth_head[8] <= BOARD_MAC[31:24];
         eth_head[9] <= BOARD_MAC[23:16];
         eth_head[10] <= BOARD_MAC[15:8];
         eth_head[11] <= BOARD_MAC[7:0];
-        
+
         eth_head[12] <= ETH_TYPE[15:8];
         eth_head[13] <= ETH_TYPE[7:0];
     end
@@ -292,7 +297,7 @@ always @(posedge clk or negedge rst_n) begin
                 if(trig_tx_en) begin
                     skip_en <= 1'b1;
                     ip_head[0] <= {8'h45,8'h00,total_num};
-                    // 16位标识，每次发送UDP包累加1 (正好适合多包发送)
+                    // Increment the IPv4 identification field for each transmitted packet.
                     ip_head[1][31:16] <= ip_head[1][31:16] + 1'b1;
                     ip_head[1][15:0] <= 16'h4000;
                     ip_head[2] <= {8'h40,8'd17,16'h0};
@@ -302,7 +307,7 @@ always @(posedge clk or negedge rst_n) begin
                     ip_head[6] <= {udp_num,16'h0000};
                 end
             end
-            st_check_sum: begin                           
+            st_check_sum: begin
                 cnt <= cnt + 5'd1;
                 if(cnt == 5'd0) begin
                     check_buffer <= ip_head[0][31:16] + ip_head[0][15:0]
@@ -311,18 +316,18 @@ always @(posedge clk or negedge rst_n) begin
                                     + ip_head[3][31:16] + ip_head[3][15:0]
                                     + ip_head[4][31:16] + ip_head[4][15:0];
                 end
-                else if(cnt == 5'd1)                      
+                else if(cnt == 5'd1)
                     check_buffer <= check_buffer[31:16] + check_buffer[15:0];
-                else if(cnt == 5'd2) begin                
+                else if(cnt == 5'd2) begin
                     check_buffer <= check_buffer[31:16] + check_buffer[15:0];
                 end
-                else if(cnt == 5'd3) begin                
+                else if(cnt == 5'd3) begin
                     skip_en <= 1'b1;
                     cnt <= 5'd0;
                     ip_head[2][15:0] <= ~check_buffer[15:0];
                 end
             end
-            st_preamble : begin                           
+            st_preamble : begin
                 gmii_tx_en <= 1'b1;
                 gmii_txd <= preamble[cnt];
                 if(cnt == 5'd7) begin
@@ -332,7 +337,7 @@ always @(posedge clk or negedge rst_n) begin
                 else
                     cnt <= cnt + 5'd1;
             end
-            st_eth_head : begin                           
+            st_eth_head : begin
                 gmii_tx_en <= 1'b1;
                 crc_en <= 1'b1;
                 gmii_txd <= eth_head[cnt];
@@ -343,7 +348,7 @@ always @(posedge clk or negedge rst_n) begin
                 else
                     cnt <= cnt + 5'd1;
             end
-            st_ip_head  : begin                           
+            st_ip_head  : begin
                 crc_en <= 1'b1;
                 gmii_tx_en <= 1'b1;
                 tx_bit_sel <= tx_bit_sel + 2'd1;
@@ -367,8 +372,8 @@ always @(posedge clk or negedge rst_n) begin
                         cnt <= cnt + 5'd1;
                 end
             end
-            st_tx_data  : begin                           
-                if(tx_data_num != 16'd0)begin         
+            st_tx_data  : begin
+                if(tx_data_num != 16'd0)begin
                     crc_en <= 1'b1;
                     gmii_tx_en <= 1'b1;
                     tx_bit_sel <= tx_bit_sel + 3'd1;
@@ -397,7 +402,7 @@ always @(posedge clk or negedge rst_n) begin
                     else if(tx_bit_sel == 3'd3)
                         gmii_txd <= tx_data[7:0];
                 end
-                else begin         
+                else begin
                     crc_en <= 1'b1;
                     gmii_tx_en <= 1'b1;
                     if(data_cnt < real_tx_data_num - 16'd1)begin
@@ -410,7 +415,7 @@ always @(posedge clk or negedge rst_n) begin
                     end
                 end
             end
-            st_crc      : begin                           
+            st_crc      : begin
                 gmii_tx_en <= 1'b1;
                 tx_bit_sel <= tx_bit_sel + 3'd1;
                 if(tx_bit_sel == 3'd0)
@@ -435,13 +440,13 @@ always @(posedge clk or negedge rst_n) begin
     end
 end
 
-// crc值复位信号（单独隔离出来）
+// Reset the CRC accumulator between frames.
 always @(posedge clk or negedge rst_n) begin
     if(!rst_n) begin
         crc_clr <= 1'b0;
     end
     else begin
-        crc_clr <= tx_done_t; // 每个单包结束后都要复位CRC模块
+        crc_clr <= tx_done_t; // Reset CRC after each transmitted frame.
     end
 end
 

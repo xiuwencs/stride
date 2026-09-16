@@ -1,27 +1,30 @@
+// GMII/RGMII bridge connecting the receive and transmit DDR adapters.
+// The transmit GMII clock is the same clock as the receive GMII clock.
+
 `timescale  1ns/1ns
 ////////////////////////////////////////////////////////////////////////
 // Author  : EmbedFire
-// 实验平台: 野火FPGA系列开发板
-// 公司    : http://www.embedfire.com
-// 论坛    : http://www.firebbs.cn
-// 淘宝    : https://fire-stm32.taobao.com
+// Platform: EmbedFire FPGA development boards.
+// Company : http://www.embedfire.com
+// Forum   : http://www.firebbs.cn
+// Store   : https://fire-stm32.taobao.com
 ////////////////////////////////////////////////////////////////////////
 
 module gmii_to_rgmii(
-    //以太网GMII接口
-    output             gmii_rx_clk , //GMII接收时钟
-    output             gmii_rx_dv  , //GMII接收数据有效信号
-    output      [7:0]  gmii_rxd    , //GMII接收数据
-    output             gmii_tx_clk , //GMII发送时钟
-    input              gmii_tx_en  , //GMII发送数据使能信号
-    input       [7:0]  gmii_txd    , //GMII发送数据
-    //以太网RGMII接口
-    input              rgmii_rxc   , //RGMII接收时钟
-    input              rgmii_rx_ctl, //RGMII接收数据控制信号
-    input       [3:0]  rgmii_rxd   , //RGMII接收数据
-    output             rgmii_txc   , //RGMII发送时钟
-    output             rgmii_tx_ctl, //RGMII发送数据控制信号
-    output      [3:0]  rgmii_txd     //RGMII发送数据
+    // GMII interface.
+    output             gmii_rx_clk , // GMII receive clock.
+    output             gmii_rx_dv  , // GMII receive-data valid.
+    output      [7:0]  gmii_rxd    , // Eight-bit GMII receive data.
+    output             gmii_tx_clk , // GMII transmit clock.
+    input              gmii_tx_en  , // GMII transmit-data valid.
+    input       [7:0]  gmii_txd    , // Eight-bit GMII transmit data.
+    // RGMII interface.
+    input              rgmii_rxc   , // RGMII receive clock.
+    input              rgmii_rx_ctl, // DDR receive control from the PHY.
+    input       [3:0]  rgmii_rxd   , // DDR receive data from the PHY.
+    output             rgmii_txc   , // Forwarded RGMII transmit clock.
+    output             rgmii_tx_ctl, // DDR transmit control to the PHY.
+    output      [3:0]  rgmii_txd     // DDR transmit data to the PHY.
     );
 
 //*****************************************************
@@ -30,7 +33,6 @@ module gmii_to_rgmii(
 
 assign gmii_tx_clk = gmii_rx_clk;
 
-//RGMII接收
 rgmii_rx u_rgmii_rx(
     .gmii_rx_clk   (gmii_rx_clk ),
     .rgmii_rxc     (rgmii_rxc   ),
@@ -41,7 +43,6 @@ rgmii_rx u_rgmii_rx(
     .gmii_rxd      (gmii_rxd    )
     );
 
-//RGMII发送
 rgmii_tx u_rgmii_tx(
     .gmii_tx_clk   (gmii_tx_clk ),
     .gmii_tx_en    (gmii_tx_en  ),

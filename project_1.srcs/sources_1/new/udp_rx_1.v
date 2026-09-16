@@ -1,63 +1,78 @@
+// GMII Ethernet/IPv4/UDP receive parser and 8-to-32-bit payload assembler.
+// Packet-start metadata classifies the STT update port before payload words
+// arrive. Ordinary completion levels are preserved across update packets.
+// A truncated payload generates rec_abort. Update traffic must be UDP and
+// unfragmented; this parser does not validate Ethernet FCS or IP/UDP checksums.
+
 `timescale  1ns/1ns
 ////////////////////////////////////////////////////////////////////////
 // Author  : EmbedFire
-// 实验平台: 野火FPGA系列开发板
-// 公司    : http://www.embedfire.com
-// 论坛    : http://www.firebbs.cn
-// 淘宝    : https://fire-stm32.taobao.com
+// Platform: EmbedFire FPGA development boards.
+// Company : http://www.embedfire.com
+// Forum   : http://www.firebbs.cn
+// Store   : https://fire-stm32.taobao.com
 ////////////////////////////////////////////////////////////////////////
 
 module udp_rx(
-    input                clk         ,    //时钟信号
-    input                rst_n       ,    //复位信号，低电平有效
+    input                clk         ,    // Module clock.
+    input                rst_n       ,    // Active-low asynchronous reset.
 
-    input                gmii_rx_dv  ,    //GMII输入数据有效信号
-    input        [7:0]   gmii_rxd    ,    //GMII输入数据
-    output  reg          rec_one_done,    //当前数据包分片接收完成
-    output  reg          rec_all_done,    //以太网所有分片数据接收完成信号
-    output  reg          rec_en      ,    //以太网接收的数据使能信号
-    output  reg  [31:0]  rec_data    ,    //以太网接收的数据
-    output  reg  [15:0]  rec_byte_num     //以太网接收的有效字数 单位:byte
+    input                gmii_rx_dv  ,    // GMII receive-data valid.
+    input        [7:0]   gmii_rxd    ,    // Eight-bit GMII receive data.
+    output  reg          rec_one_done,    // Completion indication for an ordinary data packet.
+    output  reg          rec_all_done,    // Ordinary input-stream completion level; update packets leave it unchanged.
+    output  reg          rec_en      ,    // One-cycle valid strobe for the assembled payload word.
+    output  reg  [31:0]  rec_data    ,    // Payload word, with the earliest byte in bits [31:24].
+    output reg           rec_start, // Packet start; rec_update and rec_payload_len are valid with this pulse.
+    output reg           rec_done, // Payload complete; may coincide with the final rec_en word.
+    output reg           rec_abort, // Truncated-payload indication.
+    output reg           rec_update, // True for the reserved STT update destination port.
+    output wire [15:0]   rec_payload_len, // Declared UDP payload length, available before the first word.
+    output  reg  [15:0]  rec_byte_num     // Payload byte count reported at packet completion.
     );
 
 //parameter define
-//开发板MAC地址
+
+parameter STT_UPDATE_PORT = 16'h5354;
 parameter BOARD_MAC = 48'hff_ff_ff_ff_ff_ff;
-//开发板IP地址
+
 parameter BOARD_IP = {8'd0,8'd0,8'd0,8'd0};
 
-localparam  st_idle     = 7'b000_0001; //初始状态，等待接收前导码
-localparam  st_preamble = 7'b000_0010; //接收前导码状态
-localparam  st_eth_head = 7'b000_0100; //接收以太网帧头
-localparam  st_ip_head  = 7'b000_1000; //接收IP首部
-localparam  st_udp_head = 7'b001_0000; //接收UDP首部
-localparam  st_rx_data  = 7'b010_0000; //接收有效数据
-localparam  st_rx_end   = 7'b100_0000; //接收结束
+localparam  st_idle     = 7'b000_0001; // Wait for the next frame.
+localparam  st_preamble = 7'b000_0010; // Receive the preamble and start delimiter.
+localparam  st_eth_head = 7'b000_0100; // Process the Ethernet header.
+localparam  st_ip_head  = 7'b000_1000; // Process the IPv4 header.
+localparam  st_udp_head = 7'b001_0000; // Process the UDP header.
+localparam  st_rx_data  = 7'b010_0000; // Assemble payload words.
+localparam  st_rx_end   = 7'b100_0000; // Finish this receive transaction.
 
-localparam  ETH_TYPE    = 16'h0800   ; //以太网协议类型 IP协议
+localparam  ETH_TYPE    = 16'h0800   ; // Ethernet type for IPv4.
 
 //reg define
 reg  [6:0]   cur_state       ;
 reg  [6:0]   next_state      ;
 
-reg          skip_en         ; //控制状态跳转使能信号
-reg          error_en        ; //解析错误使能信号
-reg  [4:0]   cnt             ; //解析数据计数器
-reg  [47:0]  des_mac         ; //目的MAC地址
-reg  [15:0]  eth_type        ; //以太网类型
-reg  [31:0]  des_ip          ; //目的IP地址
-reg  [5:0]   ip_head_byte_num; //IP首部长度
-reg  [15:0]  udp_byte_num    ; //UDP长度
-reg  [15:0]  data_byte_num   ; //数据长度
-reg  [15:0]  data_cnt        ; //有效数据计数
-reg  [1:0]   rec_en_cnt      ; //8bit转32bit计数器
-reg          sharding_end    ; //表示接收到最后一个分片
+reg          skip_en         ; // Advances the receive parser to the next header or payload stage.
+reg          error_en        ; // Rejects the current frame after a parser error.
+reg  [4:0]   cnt             ; // Byte offset within the current header.
+reg  [47:0]  des_mac         ; // Destination MAC address assembled from the frame.
+reg  [15:0]  eth_type        ; // Received Ethernet type field.
+reg  [31:0]  des_ip          ; // Destination IPv4 address assembled from the frame.
+reg  [5:0]   ip_head_byte_num; // IPv4 header length in bytes.
+reg  [15:0]  udp_byte_num    ; // UDP header plus payload length in bytes.
+reg  [15:0]  data_byte_num   ; // UDP payload length in bytes.
+reg  [15:0]  data_cnt        ; // Payload byte counter.
+reg  [1:0]   rec_en_cnt      ; // Byte position within a 32-bit payload word.
+reg [15:0] udp_dest_port;
+reg [15:0] ip_fragment;
+reg [7:0] ip_protocol;
+assign rec_payload_len = data_byte_num;
+reg          sharding_end    ; // Legacy end-of-stream indication derived from the IPv4 MF bit.
 
 //*****************************************************
 //**                    main code
 //*****************************************************
 
-//(三段式状态机)同步时序描述状态转移
 always @(posedge clk or negedge rst_n) begin
     if(!rst_n)
         cur_state <= st_idle;
@@ -65,17 +80,16 @@ always @(posedge clk or negedge rst_n) begin
         cur_state <= next_state;
 end
 
-//组合逻辑判断状态转移条件
 always @(*) begin
     next_state = st_idle;
     case(cur_state)
-        st_idle : begin                                     //等待接收前导码
+        st_idle : begin                                     // Wait for the next frame.
             if(skip_en)
                 next_state = st_preamble;
             else
                 next_state = st_idle;
         end
-        st_preamble : begin                                 //接收前导码
+        st_preamble : begin                                 // Receive the preamble and start delimiter.
             if(skip_en)
                 next_state = st_eth_head;
             else if(error_en)
@@ -83,7 +97,7 @@ always @(*) begin
             else
                 next_state = st_preamble;
         end
-        st_eth_head : begin                                 //接收以太网帧头
+        st_eth_head : begin                                 // Process the Ethernet header.
             if(skip_en)
                 next_state = st_ip_head;
             else if(error_en)
@@ -91,7 +105,7 @@ always @(*) begin
             else
                 next_state = st_eth_head;
         end
-        st_ip_head : begin                                  //接收IP首部
+        st_ip_head : begin                                  // Process the IPv4 header.
             if(skip_en)
                 next_state = st_udp_head;
             else if(error_en)
@@ -99,19 +113,21 @@ always @(*) begin
             else
                 next_state = st_ip_head;
         end
-        st_udp_head : begin                                 //接收UDP首部
-            if(skip_en)
+        st_udp_head : begin                                 // Process the UDP header.
+            if(error_en)
+                next_state = st_rx_end;
+            else if(skip_en)
                 next_state = st_rx_data;
             else
                 next_state = st_udp_head;
         end
-        st_rx_data : begin                                  //接收有效数据
+        st_rx_data : begin                                  // Assemble payload words.
             if(skip_en)
                 next_state = st_rx_end;
             else
                 next_state = st_rx_data;
         end
-        st_rx_end : begin                                   //接收结束
+        st_rx_end : begin                                   // Finish this receive transaction.
             if(skip_en)
                 next_state = st_idle;
             else
@@ -119,9 +135,11 @@ always @(*) begin
         end
         default : next_state = st_idle;
     endcase
+    // Recover from a frame that ends before its declared headers or payload are complete.
+    if (!gmii_rx_dv && cur_state != st_idle && cur_state != st_rx_end)
+        next_state = st_idle;
 end
 
-//时序电路描述状态输出,解析以太网数据
 always @(posedge clk or negedge rst_n) begin
     if(!rst_n) begin
         skip_en <= 1'b0;
@@ -141,11 +159,21 @@ always @(posedge clk or negedge rst_n) begin
         rec_byte_num <= 16'd0;
         sharding_end <= 1'd0;
         rec_one_done <= 1'd0;
+        rec_start <= 0;
+        rec_done <= 0;
+        rec_abort <= 0;
+        rec_update <= 0;
+        udp_dest_port <= 0;
+        ip_fragment <= 0;
+        ip_protocol <= 0;
     end
     else begin
         skip_en <= 1'b0;
         error_en <= 1'b0;
         rec_en <= 1'b0;
+        rec_start <= 0;
+        rec_done <= 0;
+        rec_abort <= !gmii_rx_dv && cur_state == st_rx_data && !skip_en;
         case(next_state)
             st_idle : begin
                 cnt <= 5'd0;
@@ -160,20 +188,20 @@ always @(posedge clk or negedge rst_n) begin
                 rec_data <= 32'd0;
                 rec_byte_num <= 16'd0;
                 rec_one_done <= 1'd0;
-                if((gmii_rx_dv == 1'b1) && (gmii_rxd == 8'h55))begin    //接收完一个数据包后，所有数据清空
+                if((gmii_rx_dv == 1'b1) && (gmii_rxd == 8'h55))begin
                     skip_en <= 1'b1;
                     sharding_end <= 1'd0;
-                    rec_all_done <= 1'b0;
+                    // Keep the data-stream completion level across update packets.
                 end
             end
             st_preamble : begin
-                if(gmii_rx_dv) begin                         //解析前导码
+                if(gmii_rx_dv) begin                         // Validate the Ethernet preamble and start-of-frame delimiter.
                     cnt <= cnt + 5'd1;
-                    if((cnt < 5'd6) && (gmii_rxd != 8'h55))  //7个8'h55
+                    if((cnt < 5'd6) && (gmii_rxd != 8'h55))  // Seven preamble bytes of 0x55.
                         error_en <= 1'b1;
                     else if(cnt==5'd6) begin
                         cnt <= 5'd0;
-                        if(gmii_rxd==8'hd5)                  //1个8'hd5
+                        if(gmii_rxd==8'hd5)                  // Start-of-frame delimiter 0xD5.
                             skip_en <= 1'b1;
                         else
                             error_en <= 1'b1;
@@ -184,13 +212,13 @@ always @(posedge clk or negedge rst_n) begin
                 if(gmii_rx_dv) begin
                     cnt <= cnt + 5'b1;
                     if(cnt < 5'd6)
-                        des_mac <= {des_mac[39:0],gmii_rxd}; //目的MAC地址
+                        des_mac <= {des_mac[39:0],gmii_rxd};
                     else if(cnt == 5'd12)
-                        eth_type[15:8] <= gmii_rxd;          //以太网协议类型
+                        eth_type[15:8] <= gmii_rxd;
                     else if(cnt == 5'd13) begin
                         eth_type[7:0] <= gmii_rxd;
                         cnt <= 5'd0;
-                        //判断MAC地址是否为开发板MAC地址或者公共地址
+                        // Accept the local or broadcast destination MAC address.
                         if(((des_mac == BOARD_MAC) ||(des_mac == 48'hff_ff_ff_ff_ff_ff))
                        && eth_type[15:8] == ETH_TYPE[15:8] && gmii_rxd == ETH_TYPE[7:0])
                             skip_en <= 1'b1;
@@ -205,14 +233,19 @@ always @(posedge clk or negedge rst_n) begin
                     if(cnt == 5'd0)
                         ip_head_byte_num <= {gmii_rxd[3:0],2'd0};
                     else if(cnt == 5'd6)begin
-                        if(gmii_rxd[5] == 0)  //分片标志位为零，表示后续没有分片,单个文件接收结束
+                        ip_fragment[15:8] <= gmii_rxd;
+                        if(gmii_rxd[5] == 0)  // MF=0 marks the end of the legacy input stream.
                             sharding_end <= 1'b1;
                     end
+                    else if(cnt == 5'd7)
+                        ip_fragment[7:0] <= gmii_rxd;
+                    else if(cnt == 5'd9)
+                        ip_protocol <= gmii_rxd;
                     else if((cnt >= 5'd16) && (cnt <= 5'd18))
-                        des_ip <= {des_ip[23:0],gmii_rxd};   //目的IP地址
+                        des_ip <= {des_ip[23:0],gmii_rxd};
                     else if(cnt == 5'd19) begin
                         des_ip <= {des_ip[23:0],gmii_rxd};
-                        //判断IP地址是否为开发板IP地址
+                        // Require the local destination IPv4 address.
                         if((des_ip[23:0] == BOARD_IP[31:8])
                             && (gmii_rxd == BOARD_IP[7:0])) begin
                             if(cnt == ip_head_byte_num - 1'b1) begin
@@ -221,13 +254,13 @@ always @(posedge clk or negedge rst_n) begin
                             end
                         end
                         else begin
-                        //IP错误，停止解析数据
+                        // Reject a frame addressed to a different IPv4 destination.
                             error_en <= 1'b1;
                             cnt <= 5'd0;
                         end
                     end
                     else if(cnt == ip_head_byte_num - 1'b1) begin
-                        skip_en <=1'b1;                      //IP首部解析完成
+                        skip_en <=1'b1;
                         cnt <= 5'd0;
                     end
                 end
@@ -235,38 +268,53 @@ always @(posedge clk or negedge rst_n) begin
             st_udp_head : begin
                 if(gmii_rx_dv) begin
                     cnt <= cnt + 5'd1;
-                    if(cnt == 5'd4)
-                        udp_byte_num[15:8] <= gmii_rxd;      //解析UDP字节长度
+                    if(cnt == 5'd2)
+                        udp_dest_port[15:8] <= gmii_rxd;
+                    else if(cnt == 5'd3)
+                        udp_dest_port[7:0] <= gmii_rxd;
+                    else if(cnt == 5'd4)
+                        udp_byte_num[15:8] <= gmii_rxd;
                     else if(cnt == 5'd5)
                         udp_byte_num[7:0] <= gmii_rxd;
                     else if(cnt == 5'd7) begin
-                        //有效数据字节长度，（UDP首部8个字节，所以减去8）
+                        // Subtract the eight-byte UDP header to obtain the payload length.
                         data_byte_num <= udp_byte_num - 16'd8;
-                        skip_en <= 1'b1;
+                        // Classify the packet before any payload word is emitted. Only ordinary
+                        // traffic may clear rec_all_done; control traffic must not restart the scan.
+                        rec_update <= (udp_dest_port == STT_UPDATE_PORT);
+                        if (udp_byte_num <= 8 ||
+                            (udp_dest_port == STT_UPDATE_PORT &&
+                             (ip_protocol != 8'd17 || ip_fragment[13:0] != 0))) begin
+                            error_en <= 1'b1;
+                        end else begin
+                            skip_en <= 1'b1;
+                            rec_start <= 1'b1;
+                            if (udp_dest_port != STT_UPDATE_PORT)
+                                rec_all_done <= 1'b0;
+                        end
                         cnt <= 5'd0;
                     end
                 end
             end
             st_rx_data : begin
-                //接收数据，转换成32bit
+                // Pack incoming bytes into 32-bit words in network byte order.
                 if(gmii_rx_dv) begin
                     data_cnt <= data_cnt + 16'd1;
                     rec_en_cnt <= rec_en_cnt + 2'd1;
                     if(data_cnt == data_byte_num - 16'd1) begin
-                        skip_en <= 1'b1;                    //有效数据接收完成
+                        skip_en <= 1'b1;                    // The declared UDP payload has been received.
                         data_cnt <= 16'd0;
                         rec_en_cnt <= 2'd0;
                         rec_en <= 1'b1;
                         rec_byte_num <= data_byte_num;
-                        if(sharding_end)begin
-                            rec_all_done <= 1'b1;
-                            rec_one_done <= 1'd1;
+                        rec_done <= 1'b1;
+                        if (!rec_update) begin
+                            rec_one_done <= 1'b1;
+                            if (sharding_end) rec_all_done <= 1'b1;
                         end
-                        else
-                            rec_one_done <= 1'd1;
                     end
-                    //先收到的数据放在了rec_data的高位,所以当数据不是4的倍数时,
-                    //低位数据为无效数据，可根据有效字节数来判断(rec_byte_num)
+                    // The earliest byte occupies the most significant byte of rec_data.
+                    // For a partial final word, use rec_byte_num to identify valid bytes.
                     if(rec_en_cnt == 2'd0)
                         rec_data[31:24] <= gmii_rxd;
                     else if(rec_en_cnt == 2'd1)
@@ -279,14 +327,12 @@ always @(posedge clk or negedge rst_n) begin
                     end
                 end
             end
-            st_rx_end : begin                               //单包数据接收完成
+            st_rx_end : begin                               // Finish this receive transaction.
                 skip_en <= 1'b1;
             end
             default : ;
         endcase
     end
 end
-
-
 
 endmodule

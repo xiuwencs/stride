@@ -1,30 +1,33 @@
+// RGMII receive adapter: capture both nibbles of each byte with IDDRs.
+// Reconstruct GMII data and qualify receive-valid from the DDR control samples.
+
 `timescale  1ns/1ns
 ////////////////////////////////////////////////////////////////////////
 // Author  : EmbedFire
-// 实验平台: 野火FPGA系列开发板
-// 公司    : http://www.embedfire.com
-// 论坛    : http://www.firebbs.cn
-// 淘宝    : https://fire-stm32.taobao.com
+// Platform: EmbedFire FPGA development boards.
+// Company : http://www.embedfire.com
+// Forum   : http://www.firebbs.cn
+// Store   : https://fire-stm32.taobao.com
 ////////////////////////////////////////////////////////////////////////
 
 module rgmii_rx(
-    //以太网RGMII接口
-    input              rgmii_rxc   , //RGMII接收时钟
-    input              rgmii_rx_ctl, //RGMII接收数据控制信号
-    input       [3:0]  rgmii_rxd   , //RGMII接收数据
+    // RGMII interface.
+    input              rgmii_rxc   , // RGMII receive clock.
+    input              rgmii_rx_ctl, // DDR receive control from the PHY.
+    input       [3:0]  rgmii_rxd   , // DDR receive data from the PHY.
 
-    //以太网GMII接口
-    output             gmii_rx_clk , //GMII接收时钟
-    output             gmii_rx_dv  , //GMII接收数据有效信号
-    output      [7:0]  gmii_rxd      //GMII接收数据
+    // GMII interface.
+    output             gmii_rx_clk , // GMII receive clock.
+    output             gmii_rx_dv  , // GMII receive-data valid.
+    output      [7:0]  gmii_rxd      // Eight-bit GMII receive data.
     );
 
 //wire define
-//wire         rgmii_rxc_bufg;     //全局时钟缓存
-//wire         rgmii_rxc_bufio;    //全局时钟IO缓存
-//wire  [3:0]  rgmii_rxd_delay;    //rgmii_rxd输入延时
-//wire         rgmii_rx_ctl_delay; //rgmii_rx_ctl输入延时
-wire  [1:0]  gmii_rxdv_t;        //两位GMII接收有效信号
+// wire         rgmii_rxc_bufg;
+// wire         rgmii_rxc_bufio;
+// wire  [3:0]  rgmii_rxd_delay;
+// wire         rgmii_rx_ctl_delay;
+wire  [1:0]  gmii_rxdv_t;        // Receive-control samples from both clock edges.
 
 //*****************************************************
 //**                    main code
@@ -49,7 +52,7 @@ IDDR2 #(
    .S(1'b0)    // 1-bit set input
 );
 
-//rgmii_rxd输入延时与双沿采样
+// Sample the RGMII data nibbles on both clock edges.
 genvar i;
 generate for (i=0; i<4; i=i+1)
     begin : rxdata_bus

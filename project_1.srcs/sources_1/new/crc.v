@@ -1,32 +1,36 @@
+// Byte-parallel Ethernet CRC32 recurrence.
+// Reverse the incoming byte's bit order before the combinational update.
+// The accumulator advances on crc_en and returns to its seed on reset/clear.
+
 `timescale  1ns/1ns
 ////////////////////////////////////////////////////////////////////////
 // Author  : EmbedFire
-// 实验平台: 野火FPGA系列开发板
-// 公司    : http://www.embedfire.com
-// 论坛    : http://www.firebbs.cn
-// 淘宝    : https://fire-stm32.taobao.com
+// Platform: EmbedFire FPGA development boards.
+// Company : http://www.embedfire.com
+// Forum   : http://www.firebbs.cn
+// Store   : https://fire-stm32.taobao.com
 ////////////////////////////////////////////////////////////////////////
 
 module crc32_d8(
-    input                 clk     ,  //时钟信号
-    input                 rst_n   ,  //复位信号，低电平有效
-    input         [7:0]   data    ,  //输入待校验8位数据
-    input                 crc_en  ,  //crc使能，开始校验标志
-    input                 crc_clr ,  //crc数据复位信号
-    output   reg  [31:0]  crc_data,  //CRC校验数据
-    output        [31:0]  crc_next   //CRC下次校验完成数据
+    input                 clk     ,  // Module clock.
+    input                 rst_n   ,  // Active-low asynchronous reset.
+    input         [7:0]   data    ,  // Input byte for the CRC update.
+    input                 crc_en  ,  // Enables the CRC update for the current byte.
+    input                 crc_clr ,  // Restores the CRC seed between frames.
+    output   reg  [31:0]  crc_data,  // Registered CRC accumulator.
+    output        [31:0]  crc_next   // Combinational CRC value after the current byte.
     );
 
 //*****************************************************
 //**                    main code
 //*****************************************************
 
-//输入待校验8位数据,需要先将高低位互换
+// Reverse the input bit order before applying the CRC recurrence.
 wire    [7:0]  data_t;
 
 assign data_t = {data[0],data[1],data[2],data[3],data[4],data[5],data[6],data[7]};
 
-//CRC32的生成多项式为：G(x)= x^32 + x^26 + x^23 + x^22 + x^16 + x^12 + x^11
+// CRC32 polynomial: G(x) = x^32 + x^26 + x^23 + x^22 + x^16 + x^12 + x^11
 //+ x^10 + x^8 + x^7 + x^5 + x^4 + x^2 + x^1 + 1
 
 assign crc_next[0] = crc_data[24] ^ crc_data[30] ^ data_t[0] ^ data_t[6];
@@ -98,7 +102,7 @@ assign crc_next[31] = crc_data[23] ^ crc_data[29] ^ data_t[5];
 always @(posedge clk or negedge rst_n) begin
     if(!rst_n)
         crc_data <= 32'hff_ff_ff_ff;
-    else if(crc_clr)                             //CRC校验值复位
+    else if(crc_clr)
         crc_data <= 32'hff_ff_ff_ff;
     else if(crc_en)
         crc_data <= crc_next;
